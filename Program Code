@@ -1,0 +1,434 @@
+#include <Wire.h>
+#include "RTClib.h"
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+#include "thingProperties.h"
+
+// Initialize DS3231 RTC
+RTC_DS3231 rtc;
+
+// Initialize LCD (change address if needed)
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Time adjustment (modify these values as needed)
+const int HOURS_ADJUST = 0;    // Add hours if clock is slow
+const int MINUTES_ADJUST =0;   // Add minutes
+const int SECONDS_ADJUST = 0;   // Add seconds
+
+// Servo
+Servo feederServo;
+#define SERVO_PIN 19
+
+// LDR (Photoresistor) and LED
+const int ldrPin = 34;     // GPIO34 for the LDR sensor
+const int ledPin = 13;      // GPI13 for the LED
+const int DARKNESS_THRESHOLD = 1000;  // Adjust based on your environment
+
+// Feeding times (updated with default 8am and 5pm)
+const int NUM_FEEDING_TIMES = 2;
+int feedingTimes[NUM_FEEDING_TIMES][2] = {
+  {8, 0}, {17, 0}
+};
+int displayState = 0;
+unsigned long displayToggleTime = 0;
+const unsigned long displayToggleInterval = 5000;
+
+void setup() {
+  Serial.begin(9600);
+  
+  // Initialize I2C devices
+  Wire.begin(21, 22); // SDA, SCL pins for ESP32
+  lcd.init();
+  lcd.backlight();
+  lcd.print("Initializing...");
+  initProperties();
+  ArduinoCloud.begin(ArduinoIoTPreferredConnection);
+  setDebugMessageLevel(2);
+  ArduinoCloud.printDebugInfo();
+  
+  // Start RTC
+  if (!rtc.begin()) {
+  Serial.println("RTC Not Found!");
+    lcd.clear();
+    lcd.print("RTC Error!");
+    while(1);
+  }
+  // rtc.adjust(DateTime(F(_DATE_), F(_TIME_)));
+  // Servo
+  feederServo.attach(SERVO_PIN);
+  feederServo.write(0);
+  
+  // Setup for LED
+  pinMode(ledPin, OUTPUT);
+  // Set initial values for cloud variables
+  morningFeed = "08:00";
+  afternoonFeed = "17:00";
+ 
+  Serial.println(" Simple Aquarium Control System Ready! ");
+  delay(2000);
+  lcd.clear();
+  displayToggleTime = millis();
+}
+
+void loop() {
+  ArduinoCloud.update();
+
+  // Get current time with adjustment
+  DateTime now = rtc.now() + TimeSpan(0,HOURS_ADJUST,MINUTES_ADJUST,SECONDS_ADJUST);
+  
+  // Check for feeding
+  for (int i = 0; i < NUM_FEEDING_TIMES; i++) {
+    if (now.hour() == feedingTimes[i][0] &&
+        now.minute() == feedingTimes[i][1] &&
+        now.second() == 0) {
+      feedFish();
+      break;
+    }
+  }
+  // Check LDR and control LED
+  checkLightAndControlLED();
+
+  // Toggle LCD display
+  if (millis() - displayToggleTime >= displayToggleInterval) {
+    displayToggleTime = millis();
+    displayState = (displayState + 1) % 2; // Now only 2 states (next feeding, current time)
+    lcd.clear();
+  }
+  // Display logic
+  switch (displayState) {
+    case 0:
+      displayNextFeeding(now);
+      break;
+    case 1:
+      displayCurrentTime(now);
+      break;
+  }
+  delay(1000);
+}
+void checkLightAndControlLED() {
+  // Read the value from the LDR sensor (0-4095 on ESP32)
+ int lightLevel = analogRead(ldrPin);
+  // Check if it's dark - LED stays ON continuously when dark
+  if (lightLevel > DARKNESS_THRESHOLD) {
+    // It's dark, turn on the LED
+    digitalWrite(ledPin, HIGH);
+  } 
+else
+ {
+    // It's bright enough, turn off the LED
+    digitalWrite(ledPin, LOW);
+  }
+}
+void feedFish() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Feeding now...");
+  feederServo.write(90);
+  delay(200);
+  feederServo.write(0);
+  lcd.clear();
+}
+int findNextFeedingTime(DateTime now) {
+  int currentMinutes = now.hour() * 60 + now.minute();
+  int nextIndex = -1;
+  int minDiff = 24 * 60;
+
+  for (int i = 0; i < NUM_FEEDING_TIMES; i++) {
+    int feedTime = feedingTimes[i][0] * 60 + feedingTimes[i][1];
+    int diff = feedTime - currentMinutes;
+    if (diff <= 0) diff += 24 * 60;
+    if (diff < minDiff) {
+      minDiff = diff;
+      nextIndex = i;
+    }
+  }
+  return nextIndex;
+}
+void displayNextFeeding(DateTime now) {
+  int idx = findNextFeedingTime(now);
+  int hr = feedingTimes[idx][0];
+  int min = feedingTimes[idx][1];
+
+  char mer[] = "AM";
+  int dispHr = hr;
+  if (hr >= 12) {
+    mer[0] = 'P';
+    if (hr > 12) dispHr -= 12;
+  } else if (hr == 0) dispHr = 12;
+  lcd.setCursor(0, 0);
+  lcd.print("Next Feeding:");
+  lcd.setCursor(0, 1);
+  lcd.print(dispHr); lcd.print(":");
+  if (min < 10) lcd.print("0");
+  lcd.print(min); lcd.print(" "); lcd.print(mer);
+}
+
+void displayCurrentTime(DateTime now) {
+  // Convert to 12-hour format
+  int hr = now.hour() % 12;
+  if (hr == 0) hr = 12; // Convert 0 to 12 for 12 AM
+  // Determine AM or PM
+  const char* mer = now.hour() >= 12 ? "PM" : "AM";
+  lcd.setCursor(0, 0);
+  lcd.print("Current Time:");
+  lcd.setCursor(0, 1);
+  lcd.print(hr); lcd.print(":");
+  if (now.minute() < 10) lcd.print("0");
+  lcd.print(now.minute()); lcd.print(" "); lcd.print(mer);
+}
+void onManualFeedTriggerChange() {
+  if (manualFeedTrigger) {
+    feedFish();
+    manualFeedTrigger = false;
+  }
+}
+//  Since MorningFeed is READ_WRITE variable, onMorningFeedChange() is
+  executed every time a new value is received from IoT Cloud.
+void onMorningFeedChange() {
+  // Parse the new morning feed time from the cloud variable
+  int hour = morningFeed.substring(0, 2).toInt();
+  int minute = morningFeed.substring(3, 5).toInt();
+  
+  // Update the morning feeding time (index 0)
+  feedingTimes[0][0] = hour;
+  feedingTimes[0][1] = minute;
+  // Optionally, display confirmation on LCD
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Morning feed:");
+  lcd.setCursor(0, 1);
+  lcd.print(morningFeed);
+  delay(2000);
+}
+/*  Since AfternoonFeed is READ_WRITE variable, onAfternoonFeedChange() is
+  executed every time a new value is received from IoT Cloud.*/
+void onAfternoonFeedChange() {
+  // Parse the new afternoon feed time from the cloud variable
+  int hour = afternoonFeed.substring(0, 2).toInt();
+  int minute = afternoonFeed.substring(3, 5).toInt();
+  // Update the afternoon feeding time (index 1)
+  feedingTimes[1][0] = hour;
+  feedingTimes[1][1] = minute;
+  
+  // Optionally, display confirmation on LCD
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Afternoon feed:");
+  lcd.setCursor(0, 1);
+  lcd.print(afternoonFeed);
+  delay(2000);
+}
+
+#include "thingProperties.h"
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Sensor pins
+const int pH_pin = 34;
+const int turbidityPin = 35;
+// Pump 1 (drainage) control
+const int pumpPin = 27;
+bool pumpStatus = false;
+unsigned long pumpStartTime = 0;
+const unsigned long MAX_PUMP_RUNTIME = 300000;
+unsigned long lastPumpRunDuration = 0;
+
+// Pump 2 (refill) control
+const int pump2Pin = 26;
+bool pump2Status = false;
+
+// Float switches for water level detection
+const int floatSwitchPin = 14;
+const int floatSwitch2Pin = 12;
+bool floatSwitchStatus = true;
+bool floatSwitch2Status = false;
+
+// Display control
+int displayState = 0;
+unsigned long displayToggleTime = 0;
+const unsigned long displayToggleInterval = 3000;
+String currentSystemStatus = "Normal";
+bool pumpTriggered = false;
+
+// Arduino Cloud callback functions
+void onWaterStatusChange() {}
+void onPh_readingChange() {}
+void onTurbidity_voltageChange() {}
+void onPumpActiveChange() {}
+void onPump2ActiveChange() {}
+void onWaterLevelOkChange() {}
+void onSystemStatusChange() {}
+void onLastPumpRunTimeChange() {}
+void setup() {
+  Serial.begin(9600);
+  delay(1500);
+
+  // Initialize pump pins (OFF state)
+  pinMode(pumpPin, OUTPUT);
+  digitalWrite(pumpPin, LOW);
+  pinMode(pump2Pin, OUTPUT);
+  digitalWrite(pump2Pin, LOW);
+
+  // Float switches with pull-up resistors
+  pinMode(floatSwitchPin, INPUT_PULLUP);
+  pinMode(floatSwitch2Pin, INPUT_PULLUP);
+
+  // Initialize LCD
+  lcd.init();
+  lcd.backlight();
+  lcd.print("Initializing...");
+  delay(2000);
+  lcd.clear();
+  // Initialize Arduino Cloud
+  initProperties();
+  ArduinoCloud.begin(ArduinoIoTPreferredConnection);
+  setDebugMessageLevel(2);
+  ArduinoCloud.printDebugInfo();
+  // Set default values for cloud variables
+  ph_reading = 7.0;
+  turbidity_voltage = 0.0;
+  waterStatus = "Initializing...";
+  pumpActive = false;
+  pump2Active = false;
+  waterLevelOk = true;
+  systemStatus = "Normal";
+  lastPumpRunTime = 0;
+  displayToggleTime = millis();
+}
+void loop() {
+  ArduinoCloud.update();
+  // Read all sensors
+  readPHSensor();
+  readTurbiditySensor();
+  readFloatSwitch();
+  // Control pumps and update status
+  controlWaterPump();
+  updateSystemStatus();
+
+  // Toggle display every 3 seconds
+  if (millis() - displayToggleTime >= displayToggleInterval) {
+    displayToggleTime = millis();
+    displayState = (displayState + 1) % 2;
+    lcd.clear();
+  }
+  switch (displayState) {
+    case 0: displayPH(); break;
+    case 1: displayWaterStatus(); break;
+  }
+  // Show pump status when active
+  if (pumpStatus) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Pump 1: DRAINING");
+    delay(2000);
+    lcd.clear();
+  }
+  if (pump2Status) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Pump 2: REFILL");
+    delay(2000);
+    lcd.clear();
+  }
+
+  // Show alerts when system not normal
+  if (systemStatus != "Normal") {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("ALERT:");
+    lcd.setCursor(0, 1);
+    lcd.print(systemStatus);
+    delay(2000);
+    lcd.clear();
+  }
+  delay(1000);
+}
+void readPHSensor() {
+  int rawValue = analogRead(pH_pin);
+  float voltage = rawValue * (5.0 / 4095.0);
+  // Convert voltage to pH (pH 7.0 at 5.0V, -1.8V per pH unit)
+  ph_reading = 7.0 + ((voltage - 5.0) / -1.8);
+}
+void readTurbiditySensor() {
+  int sensorValue = analogRead(turbidityPin);
+  turbidity_voltage = sensorValue * (4.9 / 4095.0);
+
+  // Determine water clarity based on voltage thresholds
+  if (turbidity_voltage > 1.2 && turbidity_voltage < 1.5)
+    waterStatus = "NOT IN WATER";
+  else if (turbidity_voltage > 1.5)
+    waterStatus = "CLEAR";
+  else if (turbidity_voltage > 2.0)
+    waterStatus = "CLOUDY";
+  else
+    waterStatus = "DIRTY";
+}
+void readFloatSwitch() {
+  // Float switches are active LOW (LOW = water present)
+  floatSwitchStatus = (digitalRead(floatSwitchPin) == LOW);
+  floatSwitch2Status = (digitalRead(floatSwitch2Pin) == LOW);
+  waterLevelOk = floatSwitchStatus;
+}
+void controlWaterPump() {
+  // Start drainage pump if water quality is bad
+  if (!pumpTriggered && floatSwitchStatus && 
+      (ph_reading < 6.5 || ph_reading > 7.5 || waterStatus == "DIRTY")) {
+    digitalWrite(pumpPin, HIGH);
+    pumpStatus = true;
+    pumpActive = true;
+    pumpStartTime = millis();
+    pumpTriggered = true;
+  }
+  // Stop drainage pump when water level drops
+  if (pumpStatus && !floatSwitchStatus) {
+digitalWrite(pumpPin, LOW);
+    pumpStatus = false;
+    pumpActive = false;
+    lastPumpRunDuration = (millis() - pumpStartTime) / 1000;
+    lastPumpRunTime = lastPumpRunDuration;
+  }
+  // Start refill pump when water level is low
+  if (!floatSwitchStatus && !pumpStatus && !pump2Status) {
+    digitalWrite(pump2Pin, HIGH);
+    pump2Status = true;
+    pump2Active = true;
+  }
+
+  // Stop refill pump when tank is full (both float switches active)
+  if (pump2Status && floatSwitchStatus && floatSwitch2Status) {
+    digitalWrite(pump2Pin, LOW);
+    pump2Status = false;
+    pump2Active = false;
+    pumpTriggered = false;
+  }
+}
+void updateSystemStatus() {
+  // Set system status based on current conditions
+  if (!floatSwitchStatus)
+    systemStatus = "Low Water Alert";
+  else if (ph_reading < 6.5)
+    systemStatus = "Low pH Alert";
+  else if (ph_reading > 7.5)
+    systemStatus = "High pH Alert";
+  else if (waterStatus == "DIRTY")
+    systemStatus = "Turbidity Alert";
+  else
+    systemStatus = "Normal";
+
+  if (currentSystemStatus != systemStatus) {
+    currentSystemStatus = systemStatus;
+  }
+}
+void displayPH() {
+  lcd.setCursor(0, 0);
+  lcd.print("pH Level:");
+  lcd.setCursor(0, 1);
+  lcd.print(ph_reading, 1);
+}
+void displayWaterStatus() {
+  lcd.setCursor(0, 0);
+  lcd.print("Turbidity Status:");
+  lcd.setCursor(0, 1);
+  lcd.print(waterStatus);
+ }
